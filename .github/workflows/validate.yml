@@ -56,3 +56,7 @@ jobs:
         run: node scripts/check-references.mjs
       - name: Prove the content style flags the banned-word list
         run: bash tests/content-style-test.sh
+      - name: Prove check-backlog passes the pilot and fails each seeded fault
+        run: bash tests/check-backlog-test.sh
+      - name: Check the backlog
+        run: python3 -I plugins/standards/bin/check-backlog
