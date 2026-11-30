@@ -34,21 +34,15 @@ ISO_DATE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
 class Item:
     """One top-level list item and the lines that belong to it."""
 
-    def __init__(self, line, section, subsection):
+    def __init__(self, line, text, section, subsection):
         self.line = line
         self.section = section
         self.subsection = subsection
-        self.lines = []
-
-    @property
-    def id(self):
-        m = LEADING_ID.match(self.lines[0][1])
-        return int(m.group(1)) if m else None
-
-    @property
-    def box(self):
-        m = CHECKBOX.match(self.lines[0][1])
-        return m.group(1).lower() if m else None
+        self.lines = [(line, text)]
+        m = LEADING_ID.match(text)
+        self.id = int(m.group(1)) if m else None
+        m = CHECKBOX.match(text)
+        self.box = m.group(1).lower() if m else None
 
     def last(self):
         """Return the last non-blank (line number, text) of the item."""
@@ -66,7 +60,7 @@ class Doc:
     """
 
     def __init__(self, text):
-        self.headings = []  # (line, level, text)
+        self.headings = []  # (line, level, text, enclosing ## section)
         self.items = []
         self.ordered = []  # (line, text, section, subsection)
         section = subsection = None
@@ -75,30 +69,23 @@ class Doc:
         for n, raw in enumerate(text.splitlines(), 1):
             if FENCE.match(raw):
                 fenced = not fenced
-                if current:
-                    current.lines.append((n, raw))
-                continue
-            heading = None if fenced else HEADING.match(raw)
-            if heading:
+            elif not fenced and (heading := HEADING.match(raw)):
                 level, title = len(heading.group(1)), heading.group(2)
-                self.headings.append((n, level, title))
                 if level == 2:
                     section, subsection = title, None
                 elif level == 3:
                     subsection = title
+                self.headings.append((n, level, title, section))
                 current = None
                 continue
-            if not fenced and ITEM.match(raw):
-                current = Item(n, section, subsection)
-                current.lines.append((n, raw))
+            elif not fenced and ITEM.match(raw):
+                current = Item(n, raw, section, subsection)
                 self.items.append(current)
                 continue
+            elif not fenced and not current and (m := ORDERED.match(raw)):
+                self.ordered.append((n, m.group(1), section, subsection))
             if current:
                 current.lines.append((n, raw))
-            elif not fenced:
-                m = ORDERED.match(raw)
-                if m:
-                    self.ordered.append((n, m.group(1), section, subsection))
 
 
 def read(path):
@@ -136,7 +123,7 @@ def milestone_name(text):
 
 def check_sections(doc, faults):
     seen = {}
-    for line, level, title in doc.headings:
+    for line, level, title, _ in doc.headings:
         if level != 2:
             continue
         if title not in SECTIONS:
@@ -148,15 +135,13 @@ def check_sections(doc, faults):
     for title in SECTIONS:
         if title not in seen:
             faults.append((BACKLOG, 1, f"section '## {title}' is missing"))
-    order = sorted(seen, key=seen.get)
     want = [t for t in SECTIONS if t in seen]
-    for got, expected in zip(order, want):
-        if got != expected:
-            faults.append(
-                (BACKLOG, seen[got], f"section '## {got}' is out of order; the five run "
-                 + ", ".join(SECTIONS))
-            )
-            break
+    got = next((a for a, b in zip(seen, want) if a != b), None)
+    if got:
+        faults.append(
+            (BACKLOG, seen[got], f"section '## {got}' is out of order; the five run "
+             + ", ".join(SECTIONS))
+        )
 
 
 def check_milestones(doc, faults):
@@ -165,11 +150,8 @@ def check_milestones(doc, faults):
         if section == "Milestones" and subsection is None:
             listed.setdefault(milestone_name(text), line)
     headed = {}
-    section = None
-    for line, level, title in doc.headings:
-        if level == 2:
-            section = title
-        elif level == 3 and section == "Milestones":
+    for line, level, title, section in doc.headings:
+        if level == 3 and section == "Milestones":
             headed.setdefault(title, line)
     for name, line in headed.items():
         if name not in listed:
@@ -257,8 +239,7 @@ def check(root):
     if not faults:
         print("ok")
         return 0
-    rank = {BACKLOG: 0, ARCHIVE: 1}
-    for name, line, fault in sorted(faults, key=lambda f: (rank[f[0]], f[1])):
+    for name, line, fault in sorted(faults, key=lambda f: (f[0] != BACKLOG, f[1])):
         print(f"{name}:{line}: {fault}")
     return 1
 
@@ -287,16 +268,18 @@ def branch_texts(root):
         for name in (BACKLOG, ARCHIVE)
     ]
     out = git(root, "cat-file", "--batch", data=("\n".join(names) + "\n").encode())
-    if not out:
-        return
+    seen = set()
     pos = 0
-    while pos < len(out):
+    while out and pos < len(out):
         end = out.index(b"\n", pos)
         header = out[pos:end].split()
         pos = end + 1
         if len(header) == 3 and header[1] == b"blob":
             size = int(header[2])
-            yield out[pos : pos + size].decode("utf-8", "replace")
+            # Most branches share main's blob; parse each one once.
+            if header[0] not in seen:
+                seen.add(header[0])
+                yield out[pos : pos + size].decode("utf-8", "replace")
             pos += size + 1
 
 
@@ -308,6 +291,13 @@ def next_id(root):
     return 0
 
 
+def iso_date(text):
+    try:
+        return datetime.date.fromisoformat(text)
+    except ValueError:
+        return None
+
+
 def due(root):
     text = read(os.path.join(root, BACKLOG))
     if text is None:
@@ -317,14 +307,8 @@ def due(root):
     for item in Doc(text).items:
         if item.section != "Unplaced":
             continue
-        body = "\n".join(t for _, t in item.lines)
-        dates = []
-        for mark in DATE_MARK.findall(body):
-            for d in ISO_DATE.findall(mark):
-                try:
-                    dates.append(datetime.date.fromisoformat(d))
-                except ValueError:
-                    pass
+        marks = DATE_MARK.findall("\n".join(t for _, t in item.lines))
+        dates = [d for m in marks for s in ISO_DATE.findall(m) if (d := iso_date(s))]
         label = f"#{item.id}" if item.id is not None else "item"
         if not dates:
             print(f"{BACKLOG}:{item.line}: {label} carries no date")
