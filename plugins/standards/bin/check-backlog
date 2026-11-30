@@ -199,6 +199,10 @@ def check_path(path, root, line, faults):
     if path.endswith("/"):
         if not os.path.isdir(full):
             faults.append((BACKLOG, line, f"on touch directory '{path}' does not exist"))
+    elif os.path.isdir(full):
+        faults.append(
+            (BACKLOG, line, f"on touch path '{path}' is a directory; end it with a slash")
+        )
     elif not os.path.isfile(full):
         faults.append((BACKLOG, line, f"on touch file '{path}' does not exist"))
 
@@ -303,7 +307,7 @@ def due(root):
     if text is None:
         return 0
     stamp = os.environ.get("CHECK_BACKLOG_TODAY")
-    today = datetime.date.fromisoformat(stamp) if stamp else datetime.date.today()
+    today = (stamp and iso_date(stamp)) or datetime.date.today()
     for item in Doc(text).items:
         if item.section != "Unplaced":
             continue

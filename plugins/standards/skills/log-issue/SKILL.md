@@ -55,7 +55,9 @@ templates where the backlog is missing, and files the item with the placement `u
 
 ### Config missing or backlog file isn't in the expected format
 
-This is first-run setup for an interactive request. Ask the user these questions in a single message:
+A `BACKLOG.md` with no `BACKLOG-ARCHIVE.md` beside it is in the expected format: it belongs to a
+repo that hasn't adopted (Step 4), and setup leaves it alone. This is first-run setup for an
+interactive request. Ask the user these questions in a single message:
 
 1. **Backlog location:** "Where should the backlog file live? (default: `BACKLOG.md`
    at project root)"

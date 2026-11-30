@@ -206,6 +206,10 @@ edit 's/`src\/app.ts`/`src\/app.ts\/`/' BACKLOG.md
 expect "file marked as a directory" 1 "on touch directory 'src/app.ts/' does not exist"
 
 fresh
+edit 's/`src\/lib\/`/`src\/lib`/' BACKLOG.md
+expect "directory without its slash" 1 "BACKLOG.md:33: on touch path 'src/lib' is a directory; end it with a slash"
+
+fresh
 edit 's/`src\/app.ts`/`\/etc\/hostname`/' BACKLOG.md
 expect "absolute on touch path" 1 "on touch path '/etc/hostname' is not a path from the repo root"
 
@@ -255,6 +259,7 @@ edit 's/\*(renumbered from #2, 2026-11-29)\*/*(swept 2026-12-20)*/' BACKLOG.md
 [ -z "$(CHECK_BACKLOG_TODAY=2026-12-30 python3 -I "$script" --due)" ] || fail "swept stamp not counted"
 edit 's/ \*(2026-11-29)\* \*(swept 2026-12-20)\*//' BACKLOG.md
 CHECK_BACKLOG_TODAY=2026-12-01 expect "no date" 0 "BACKLOG.md:39: #9 carries no date" --due
+CHECK_BACKLOG_TODAY=not-a-date expect "bad date override" 0 "#9 carries no date" --due
 rm BACKLOG-ARCHIVE.md
 CHECK_BACKLOG_TODAY=2026-12-01 expect "due before adoption" 0 "#9 carries no date" --due
 
