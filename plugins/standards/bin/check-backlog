@@ -1,0 +1,363 @@
+#!/usr/bin/env -S python3 -I
+"""Check a repo's BACKLOG.md and BACKLOG-ARCHIVE.md against the shared backlog grammar.
+
+Run from the repo root. With no flag it prints each fault as file:line: fault and exits 1 on
+any, or prints ok. A repo with no BACKLOG-ARCHIVE.md has not adopted the grammar: it prints
+not adopted and exits 0. --next-id and --due report and always exit 0.
+"""
+
+import argparse
+import datetime
+import os
+import re
+import subprocess
+import sys
+
+BACKLOG = "BACKLOG.md"
+ARCHIVE = "BACKLOG-ARCHIVE.md"
+SECTIONS = ["Now", "Milestones", "On touch", "Unplaced", "Won't do"]
+DUE_DAYS = 30
+
+HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
+ITEM = re.compile(r"^- ")
+LEADING_ID = re.compile(r"^- (?:\[[ xX]\] )?\*\*#(\d+)\*\*")
+CHECKBOX = re.compile(r"^- \[([ xX])\]")
+FENCE = re.compile(r"^\s*(```|~~~)")
+PLACEMENT = re.compile(r"^\s*Placement:")
+PLACEMENT_LINE = re.compile(r"^\s*Placement: (.+?)\.?\s*$")
+ORDERED = re.compile(r"^\d+\.\s+(.*)$")
+CODE_SPAN = re.compile(r"`([^`]+)`")
+DATE_MARK = re.compile(r"\*\(([^)]*)\)\*")
+ISO_DATE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
+
+
+class Item:
+    """One top-level list item and the lines that belong to it."""
+
+    def __init__(self, line, section, subsection):
+        self.line = line
+        self.section = section
+        self.subsection = subsection
+        self.lines = []
+
+    @property
+    def id(self):
+        m = LEADING_ID.match(self.lines[0][1])
+        return int(m.group(1)) if m else None
+
+    @property
+    def box(self):
+        m = CHECKBOX.match(self.lines[0][1])
+        return m.group(1).lower() if m else None
+
+    def last(self):
+        """Return the last non-blank (line number, text) of the item."""
+        for pair in reversed(self.lines):
+            if pair[1].strip():
+                return pair
+        return self.lines[0]
+
+
+class Doc:
+    """A backlog file split into headings, items, and ordered-list lines.
+
+    An item runs from a top-level "- " line to the next one or the next heading. Lines inside a
+    code fence never start an item or a heading.
+    """
+
+    def __init__(self, text):
+        self.headings = []  # (line, level, text)
+        self.items = []
+        self.ordered = []  # (line, text, section, subsection)
+        section = subsection = None
+        current = None
+        fenced = False
+        for n, raw in enumerate(text.splitlines(), 1):
+            if FENCE.match(raw):
+                fenced = not fenced
+                if current:
+                    current.lines.append((n, raw))
+                continue
+            heading = None if fenced else HEADING.match(raw)
+            if heading:
+                level, title = len(heading.group(1)), heading.group(2)
+                self.headings.append((n, level, title))
+                if level == 2:
+                    section, subsection = title, None
+                elif level == 3:
+                    subsection = title
+                current = None
+                continue
+            if not fenced and ITEM.match(raw):
+                current = Item(n, section, subsection)
+                current.lines.append((n, raw))
+                self.items.append(current)
+                continue
+            if current:
+                current.lines.append((n, raw))
+            elif not fenced:
+                m = ORDERED.match(raw)
+                if m:
+                    self.ordered.append((n, m.group(1), section, subsection))
+
+
+def read(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except FileNotFoundError:
+        return None
+
+
+def parse_placement(value):
+    """Split a placement value into (kind, argument), or return None when it fits no form."""
+    if value in ("now", "unplaced"):
+        return value, None
+    for kind in ("milestone", "on touch", "trigger"):
+        if value.startswith(kind + " "):
+            arg = value[len(kind) + 1 :].strip()
+            if not arg:
+                return None
+            if kind == "on touch":
+                m = re.fullmatch(r"`([^`]+)`", arg)
+                if not m:
+                    return None
+                arg = m.group(1)
+            return kind, arg
+    return None
+
+
+def milestone_name(text):
+    m = CODE_SPAN.search(text)
+    if m:
+        return m.group(1)
+    return text.split(":", 1)[0].strip()
+
+
+def check_sections(doc, faults):
+    seen = {}
+    for line, level, title in doc.headings:
+        if level != 2:
+            continue
+        if title not in SECTIONS:
+            faults.append((BACKLOG, line, f"section '## {title}' is not one of the five"))
+        elif title in seen:
+            faults.append((BACKLOG, line, f"section '## {title}' appears twice"))
+        else:
+            seen[title] = line
+    for title in SECTIONS:
+        if title not in seen:
+            faults.append((BACKLOG, 1, f"section '## {title}' is missing"))
+    order = sorted(seen, key=seen.get)
+    want = [t for t in SECTIONS if t in seen]
+    for got, expected in zip(order, want):
+        if got != expected:
+            faults.append(
+                (BACKLOG, seen[got], f"section '## {got}' is out of order; the five run "
+                 + ", ".join(SECTIONS))
+            )
+            break
+
+
+def check_milestones(doc, faults):
+    listed = {}
+    for line, text, section, subsection in doc.ordered:
+        if section == "Milestones" and subsection is None:
+            listed.setdefault(milestone_name(text), line)
+    headed = {}
+    section = None
+    for line, level, title in doc.headings:
+        if level == 2:
+            section = title
+        elif level == 3 and section == "Milestones":
+            headed.setdefault(title, line)
+    for name, line in headed.items():
+        if name not in listed:
+            faults.append((BACKLOG, line, f"milestone '### {name}' is not in the ordered list"))
+    for name, line in listed.items():
+        if name not in headed:
+            faults.append((BACKLOG, line, f"milestone '{name}' has no '### {name}' section"))
+
+
+def check_placement(item, root, faults):
+    if item.section == "Won't do" or item.box == "x":
+        return
+    count = sum(1 for _, text in item.lines[1:] if PLACEMENT.match(text))
+    line, text = item.last()
+    m = PLACEMENT_LINE.match(text) if line != item.line else None
+    if not m:
+        faults.append((BACKLOG, item.line, "open item does not end with a 'Placement:' line"))
+        return
+    if count > 1:
+        faults.append((BACKLOG, item.line, f"open item has {count} 'Placement:' lines"))
+    parsed = parse_placement(m.group(1))
+    if parsed is None:
+        faults.append(
+            (BACKLOG, line, f"placement '{m.group(1)}' is not now, milestone <name>, "
+             "on touch `<path>`, trigger <event>, or unplaced")
+        )
+        return
+    kind, arg = parsed
+    if kind == "milestone":
+        if item.section != "Milestones" or item.subsection != arg:
+            faults.append((BACKLOG, line, f"placement 'milestone {arg}' sits outside '### {arg}'"))
+        return
+    home = {"now": "Now", "unplaced": "Unplaced", "on touch": "On touch", "trigger": "On touch"}
+    if item.section != home[kind]:
+        faults.append((BACKLOG, line, f"placement '{kind}' sits outside '## {home[kind]}'"))
+    if kind == "on touch":
+        check_path(arg, root, line, faults)
+
+
+def check_path(path, root, line, faults):
+    if path.startswith(("/", "~")) or ".." in path.split("/"):
+        faults.append((BACKLOG, line, f"on touch path '{path}' is not a path from the repo root"))
+        return
+    full = os.path.join(root, path)
+    if path.endswith("/"):
+        if not os.path.isdir(full):
+            faults.append((BACKLOG, line, f"on touch directory '{path}' does not exist"))
+    elif not os.path.isfile(full):
+        faults.append((BACKLOG, line, f"on touch file '{path}' does not exist"))
+
+
+def check_ids(docs, faults):
+    first = {}
+    for name, doc in docs:
+        for item in doc.items:
+            if item.id is None:
+                continue
+            if item.id in first:
+                where = "%s:%d" % first[item.id]
+                faults.append((name, item.line, f"id #{item.id} also leads {where}"))
+            else:
+                first[item.id] = (name, item.line)
+
+
+def check(root):
+    backlog, archive = read(os.path.join(root, BACKLOG)), read(os.path.join(root, ARCHIVE))
+    if archive is None:
+        print("not adopted")
+        return 0
+    faults = []
+    if backlog is None:
+        faults.append((BACKLOG, 1, "file is missing"))
+        backlog = ""
+    doc, arc = Doc(backlog), Doc(archive)
+    check_ids([(BACKLOG, doc), (ARCHIVE, arc)], faults)
+    check_sections(doc, faults)
+    check_milestones(doc, faults)
+    for item in doc.items:
+        if item.box == "x":
+            faults.append((BACKLOG, item.line, "closed '- [x]' item belongs in " + ARCHIVE))
+        check_placement(item, root, faults)
+    for item in arc.items:
+        if item.box == " ":
+            faults.append((ARCHIVE, item.line, "open '- [ ]' item belongs in " + BACKLOG))
+    if not faults:
+        print("ok")
+        return 0
+    rank = {BACKLOG: 0, ARCHIVE: 1}
+    for name, line, fault in sorted(faults, key=lambda f: (rank[f[0]], f[1])):
+        print(f"{name}:{line}: {fault}")
+    return 1
+
+
+def git(root, *args, data=None):
+    try:
+        out = subprocess.run(
+            ["git", "-C", root, *args], input=data, capture_output=True, check=True
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return out.stdout
+
+
+def branch_texts(root):
+    """Yield each backlog file's text on every local and remote-tracking branch, with no fetch."""
+    prefix = git(root, "rev-parse", "--show-prefix")
+    refs = git(root, "for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes")
+    if prefix is None or refs is None:
+        return
+    prefix = prefix.decode().strip()
+    names = [
+        f"{ref}:{prefix}{name}"
+        for ref in refs.decode().split()
+        if not ref.endswith("/HEAD")
+        for name in (BACKLOG, ARCHIVE)
+    ]
+    out = git(root, "cat-file", "--batch", data=("\n".join(names) + "\n").encode())
+    if not out:
+        return
+    pos = 0
+    while pos < len(out):
+        end = out.index(b"\n", pos)
+        header = out[pos:end].split()
+        pos = end + 1
+        if len(header) == 3 and header[1] == b"blob":
+            size = int(header[2])
+            yield out[pos : pos + size].decode("utf-8", "replace")
+            pos += size + 1
+
+
+def next_id(root):
+    texts = [read(os.path.join(root, n)) or "" for n in (BACKLOG, ARCHIVE)]
+    texts.extend(branch_texts(root))
+    ids = [item.id for text in texts for item in Doc(text).items if item.id is not None]
+    print(max(ids, default=0) + 1)
+    return 0
+
+
+def due(root):
+    text = read(os.path.join(root, BACKLOG))
+    if text is None:
+        return 0
+    stamp = os.environ.get("CHECK_BACKLOG_TODAY")
+    today = datetime.date.fromisoformat(stamp) if stamp else datetime.date.today()
+    for item in Doc(text).items:
+        if item.section != "Unplaced":
+            continue
+        body = "\n".join(t for _, t in item.lines)
+        dates = []
+        for mark in DATE_MARK.findall(body):
+            for d in ISO_DATE.findall(mark):
+                try:
+                    dates.append(datetime.date.fromisoformat(d))
+                except ValueError:
+                    pass
+        label = f"#{item.id}" if item.id is not None else "item"
+        if not dates:
+            print(f"{BACKLOG}:{item.line}: {label} carries no date")
+            continue
+        newest = max(dates)
+        age = (today - newest).days
+        if age > DUE_DAYS:
+            print(f"{BACKLOG}:{item.line}: {label} newest date {newest}, {age} days old")
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="check-backlog",
+        description="Check BACKLOG.md and BACKLOG-ARCHIVE.md in the current directory.",
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--next-id", action="store_true",
+        help="print the next free id across both files on every local and remote-tracking branch",
+    )
+    mode.add_argument(
+        "--due", action="store_true",
+        help=f"print each Unplaced item whose newest date is over {DUE_DAYS} days old or missing",
+    )
+    args = parser.parse_args()
+    root = os.getcwd()
+    if args.next_id:
+        return next_id(root)
+    if args.due:
+        return due(root)
+    return check(root)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
