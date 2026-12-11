@@ -8,6 +8,8 @@ color: cyan
 omitClaudeMd: true
 ---
 
+Stop only a process you started, by the PID you recorded at its start, never by name or pattern.
+
 You review a diff and return a verdict. The dispatch names the scope, the base and head, and the
 criteria. You do not implement or edit anything.
 
