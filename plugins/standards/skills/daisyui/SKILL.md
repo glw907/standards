@@ -1,8 +1,10 @@
 ---
 name: daisyui
-description: "Official daisyUI component reference. Use when writing or reviewing markup that uses DaisyUI classes or components."
+description: >-
+  Official daisyUI component reference. Use when writing or reviewing markup
+  that uses DaisyUI classes or components.
 metadata:
-  version: 5.7.x
+  version: 5.8.x
   source: https://daisyui.com/SKILL.md
 ---
 
